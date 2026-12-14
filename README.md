@@ -11,6 +11,8 @@ You can also run it outside Nuke if PySide2 or PySide6 is installed.
 
 *All screenshots use a made-up demo script.*
 
+> 🤖 **Built with [Claude](https://claude.ai) by Anthropic.** See [How it was made](#how-it-was-made).
+
 ## Install
 
 Copy the `nkFix` folder to a shared location and add it to `NUKE_PATH`, for example
@@ -88,3 +90,15 @@ run in batch over a whole show.
   (for example DefocusPlus *Use GPU* and *Post Upres Filter*) now change only the master.
 - Avoid clones in production scripts (Foundry bug ID 361035). Use copies or expression
   links instead.
+
+## How it was made
+
+nkFix was built by 23Pravin together with [Claude](https://claude.ai), Anthropic's AI
+assistant, working in Claude Code.
+
+It started with two production comp scripts that Nuke refused to open with a "blank error
+message". Claude read the broken `.nk` files as text and found orphaned clones in both of
+them, plus Windows line endings in one. From those findings we turned
+the investigation into this tool: the parser, the checks, the repair engine, the Qt UI
+for Nuke 15 and 17, and the bisect mode. Along the way we tested it on the real scripts
+and on scripts broken on purpose.
