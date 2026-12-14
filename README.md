@@ -7,6 +7,10 @@ to open in Nuke.
 Works in **Nuke 15** (PySide2, Python 3.10) and **Nuke 16/17** (PySide6, Python 3.11+).
 You can also run it outside Nuke if PySide2 or PySide6 is installed.
 
+![nkFix scanning a script: orphaned clones, an undefined node reference, Windows line endings and a missing gizmo](docs/problems.png)
+
+*All screenshots use a made-up demo script.*
+
 ## Install
 
 Copy the `nkFix` folder to a shared location and add it to `NUKE_PATH`, for example
@@ -34,6 +38,13 @@ it, even an empty one, because broken scripts don't need to be open.
    problem with a pass-through fix. Tick **Safe mode** to run Nuke without startup
    scripts, plugins and gizmos. If the script fails normally but loads in safe mode, the
    cause is the pipeline or a plugin, not the file. This step uses a Nuke licence.
+
+   ![Find breaking node: the run log narrowing down to the node that stops loading](docs/find-breaking-node.png)
+
+   ![The result added as a problem, with a pass-through fix](docs/breaking-node-result.png)
+
+   *Illustrative run: a stand-in for `Nuke -t` set to fail at the orphaned clone.*
+
 5. **Nodes** tab: browse every node by group. **Replace selected with pass-through**
    swaps a node or a whole group for a red NoOp/Switch that keeps its connections.
    Use it to test whether a node is the culprit.
