@@ -69,6 +69,9 @@ it, even an empty one, because broken scripts don't need to be open.
 | Nuke stops loading at a node (found by the bisect) | Pass-through |
 | Script loads in plain Nuke but not in the GUI | Points at startup scripts or the pipeline |
 
+Nodes inside groups are checked too, whether or not their lines are indented. A LiveGroup is
+checked inside when its contents are saved in the script; otherwise only the node itself is.
+
 ## Command line
 
 ```bash

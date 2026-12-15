@@ -30,7 +30,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # --------------------------------------------------------------------------
 # Scenario catalogue (shown in the UI and in reports)
@@ -197,20 +197,23 @@ GeoEnvironmentLight GeoAxis GeoMaterial GeoBindMaterial GeoPreviewSurface GeoCon
 GeoRender GeoSelect GeoEdit GeoAssign GeoLookAt GeoMergeLayers GeoAnimation GeoInstancer
 """.split())
 
-GROUP_CLASSES = ("Group", "Gizmo")
+NATIVE_OFX = ("OFXuk.co.thefoundry.keylight.",)   # OFX plugins that ship with Nuke
+GROUP_CLASSES = ("Group", "Gizmo", "LiveGroup")
 NOT_CLONE_MASTERS = {"Dot", "Input", "Output", "BackdropNode", "StickyNote", "Viewer", "Root",
                      "Group", "Gizmo", "LiveGroup"}
 NO_STACK_CLASSES = {"BackdropNode", "StickyNote"}  # neither consume nor produce stack entries
 
 CLONE_USE = re.compile(r"^clone \$(\S+) \{")
-CLONE_MASTER = re.compile(r"^clone (node\S+) ([A-Za-z_][\w]*) \{")
-NODE_START = re.compile(r"^([A-Za-z_][\w]*) \{")
+CLONE_MASTER = re.compile(r"^clone (node\S+) ([A-Za-z_][\w.]*) \{")   # dots: OFXuk.co.thefoundry...
+NODE_START = re.compile(r"^([A-Za-z_][\w.]*) \{")
 SET_RE = re.compile(r"^set (\S+) \[stack 0\]\s*$")
 LINK_RE = re.compile(r"^addUserKnob \{41 \S+.*? T ([A-Za-z_][\w]*)\.([\w.]+)")
 _TOKENS = re.compile(r'\\.|[{}"]', re.S)
-# A line that can only start a new statement (knob lines are indented or do not end in "{").
+# A line that starts a new statement. Group contents can be indented, so compare the indentation too.
 STMT_START = re.compile(r"^(?:push (?:\$\S+|0)\s*$|set \S+ \[stack 0\]\s*$|end_group\s*$"
                         r"|clone \S+ (?:\S+ )?\{\s*$|[A-Za-z_][\w.]* \{\s*$)")
+GROUP_START = re.compile(r"^(?:%s) \{" % "|".join(GROUP_CLASSES))
+FIRST_IN_GROUP = re.compile(r"^[A-Z][\w.]* \{\s*$")
 BLINK_COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 BLINK_ABS = re.compile(r"(?<![\w.])abs\s*\(")
 
@@ -284,6 +287,10 @@ class BrokenBlock:
 # --------------------------------------------------------------------------
 # Parsing
 # --------------------------------------------------------------------------
+def _indent(s):
+    return len(s) - len(s.lstrip())
+
+
 def _advance(s, depth, in_quote):
     """Read one line. Returns the new (depth, in_quote); stops when depth reaches 0.
 
@@ -340,10 +347,15 @@ def find_missing_brace(lines, start):
     """
     depth, in_quote = _advance(lines[start], 0, False)
     knob = None       # last line that began at the node's own level
+    level = _indent(lines[start])
+    is_group = GROUP_START.match(lines[start].lstrip())
     for stop in range(start + 1, len(lines)):
         if not in_quote:
-            if STMT_START.match(lines[stop]):
-                break
+            s = lines[stop].lstrip()
+            if STMT_START.match(s):
+                extra = _indent(lines[stop]) - level
+                if extra <= 0 or (is_group and extra == 1 and FIRST_IN_GROUP.match(s)):
+                    break
             if depth == 1:
                 knob = stop
         depth, in_quote = _advance(lines[stop], depth, in_quote)
@@ -354,11 +366,12 @@ def find_missing_brace(lines, start):
         end -= 1
 
     # A final "}" line means the node itself was closed, so a knob lost its brace.
-    closed = end > start and lines[end].rstrip() == "}"
+    close = lines[start][:level] + "}"
+    closed = end > start and lines[end].rstrip() == close
     in_knob = depth if closed else depth - 1
     fixed = list(lines[start:end + 1])
     if not closed:
-        fixed.append("}")
+        fixed.append(close)
     if in_knob and knob is not None:
         fixed[knob - start] += "}" * in_knob
     fixed_end, fixed_knobs = scan_block(fixed, 0)
@@ -373,7 +386,8 @@ def find_missing_brace(lines, start):
 def has_complete_node_after(lines, start):
     """True if a complete, named node appears somewhere after lines[start]."""
     for k in range(start + 1, len(lines)):
-        if NODE_START.match(lines[k]) and STMT_START.match(lines[k]):
+        s = lines[k].lstrip()
+        if NODE_START.match(s) and STMT_START.match(s):
             end, knobs = scan_block(lines, k)
             if end is not None and any(lines[n].lstrip().startswith("name ") for n in knobs):
                 return True
@@ -425,17 +439,56 @@ class NkScript:
 
     # ---- parsing -------------------------------------------------------
     def _parse(self):
+        """Read the statements, working out which LiveGroups have their contents in the file.
+
+        A LiveGroup can be saved with its contents and an end_group, or as a lone node. An
+        end_group that is left over belongs to a LiveGroup that was first read as a lone node.
+        """
+        blocks = {}        # start line -> scan_block result, so a second pass is cheap
+        with_contents = set()
+        while True:
+            self._read_statements(blocks, with_contents)
+            owner = self._livegroup_of_stray_end()
+            if owner is None:
+                return
+            with_contents.add(owner.start)
+
+    def _livegroup_of_stray_end(self):
+        for stray in self.stray_end_groups:
+            lone = [s for s in self.stmts[:stray.idx] if s.cls == "LiveGroup" and s.group_end < 0]
+            # Prefer one that is directly followed by an Input: those only exist inside groups.
+            sure = [s for s in lone if self.stmts[s.idx + 1].cls == "Input"]
+            if lone:
+                return (sure or lone)[-1]
+        return None
+
+    def _starts_contents(self, st, at_root):
+        """True if the line after this LiveGroup can only be the start of its contents."""
+        for k in range(st.end + 1, len(self.lines)):
+            s = self.lines[k]
+            if s.strip():
+                return (_indent(s) > _indent(self.lines[st.start])
+                        or (at_root and s.lstrip().startswith("Input {")))
+        return False
+
+    def _read_statements(self, blocks, with_contents):
+        self.stmts = []
+        self.truncated_at = None
+        self.missing_braces = []
+        self.stray_end_groups = []
         L = self.lines
         i = 0
         group_stack = []   # Stmt of open groups
         while i < len(L):
-            s = L[i]
+            s = L[i].lstrip()      # the contents of a group can be indented
             path = tuple(g.name for g in group_stack)
             st = None
-            if not s.strip() or s.startswith("#"):
+            if not s or s.startswith("#"):
                 i += 1
                 continue
-            if s.startswith("version "):
+            if s != L[i] and not STMT_START.match(s):
+                st = Stmt(len(self.stmts), "other", i, i, path)
+            elif s.startswith("version "):
                 self.version = s[8:].strip()
                 st = Stmt(len(self.stmts), "other", i, i, path)
             elif s.startswith("push "):
@@ -455,7 +508,9 @@ class NkScript:
                 m_master = CLONE_MASTER.match(s)
                 m_node = NODE_START.match(s)
                 if m_use or m_master or m_node:
-                    end, knobs = scan_block(L, i)
+                    if i not in blocks:
+                        blocks[i] = scan_block(L, i)
+                    end, knobs = blocks[i]
                     if m_use:
                         st = Stmt(len(self.stmts), "clone", i, i, path, var=m_use.group(1))
                     else:
@@ -475,7 +530,9 @@ class NkScript:
                     st.end = end
                     st.knob_lines = knobs
                     self._read_knobs(st)
-                    if st.kind == "node" and st.cls in GROUP_CLASSES:
+                    if st.kind == "node" and st.cls in GROUP_CLASSES and (
+                            st.cls != "LiveGroup" or i in with_contents
+                            or self._starts_contents(st, not group_stack)):
                         group_stack.append(st)
                 else:
                     st = Stmt(len(self.stmts), "other", i, i, path)
@@ -680,6 +737,8 @@ def analyse(script):
         if st.name:
             names_by_group[st.group].add(st.name)
     for st in S.nodes():
+        if st.cls == "LiveGroup" and st.group_end < 0:
+            continue    # its contents are in another file
         scope = st.group + (st.name,) if st.cls in GROUP_CLASSES else st.group
         for k in st.knob_lines:
             m = LINK_RE.match(S.lines[k].lstrip())
@@ -712,7 +771,7 @@ def analyse(script):
     # ---- node classes ------------------------------------------------
     unknown = collections.OrderedDict()
     for st in S.stmts:
-        if st.kind == "node" and st.cls not in NATIVE_CLASSES:
+        if st.kind == "node" and st.cls not in NATIVE_CLASSES and not st.cls.startswith(NATIVE_OFX):
             unknown.setdefault(st.cls, []).append(st)
     for cls, sts in unknown.items():
         plugin = "OFX plugin" if cls.startswith("OFX") else "plugin or gizmo"
@@ -795,6 +854,10 @@ class Repairer:
             out.append(line)
         return out
 
+    def _margin(self, st):
+        line = self.S.lines[st.start]
+        return line[:_indent(line)]
+
     def _passthrough(self, st, why):
         n = st.inputs
         if st.kind == "node" and st.cls in GROUP_CLASSES:
@@ -814,7 +877,8 @@ class Repairer:
         if st.ypos is not None:
             new.append("ypos %g" % st.ypos)
         new.append("}")
-        return Edit(st.start, end, new, why)
+        indent = self._margin(st)
+        return Edit(st.start, end, [indent + x for x in new], why)
 
     def edits_for(self, issue):
         opt = issue.chosen
@@ -858,8 +922,9 @@ class Repairer:
                 inputs = [x for x in extra if x.lstrip().startswith("inputs ")]
                 rest = [x for x in extra if not x.lstrip().startswith("inputs ")]
                 name = self._unique(u.group, base)
-                out.append(Edit(u.start, u.end, ["%s {" % master.cls] + inputs + body + ["name %s" % name] + rest
-                                + ["}"], why))
+                indent = self._margin(u)
+                out.append(Edit(u.start, u.end, [indent + "%s {" % master.cls] + inputs + body
+                                + [indent + "name %s" % name] + rest + [indent + "}"], why))
             return out
         raise ValueError("unknown fix kind %s" % opt.kind)
 
