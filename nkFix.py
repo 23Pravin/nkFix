@@ -13,6 +13,7 @@ Standalone:
     python nkFix.py [script.nk]          UI
     python nkFix.py --scan script.nk      print the report
     python nkFix.py --fix script.nk [-o out.nk]   apply the default fixes
+    python nkFix.py --compare older.nk script.nk  list the nodes missing since an older version
 Inside Nuke's terminal mode (used by the UI's "Find breaking node" tab):
     Nuke15.1 -t nkFix.py --bisect script.nk
 """
@@ -43,6 +44,7 @@ def _cli(argv):
     ap.add_argument("script", nargs="?", help=".nk file")
     ap.add_argument("--scan", action="store_true", help="print a report and exit")
     ap.add_argument("--fix", action="store_true", help="write a repaired copy with the default fixes")
+    ap.add_argument("--compare", metavar="OLDER", help="list the nodes that are in OLDER but not in the script")
     ap.add_argument("-o", "--output", help="repaired file path (default: <name>_repaired.nk)")
     ap.add_argument("--bisect", action="store_true", help="run inside Nuke -t to find the breaking node")
     args = ap.parse_args(argv)
@@ -50,6 +52,12 @@ def _cli(argv):
     if args.bisect:
         core.run_bisect(args.script, emit=lambda s: print(s, flush=True))
         return 0
+    if args.compare:
+        if not args.script:
+            ap.error("give the older script, then the newer one")
+        result = core.compare(core.NkScript(args.compare), core.NkScript(args.script))
+        print(core.comparison_text(result))
+        return 1 if result.missing else 0
     if args.scan or args.fix:
         if not args.script:
             ap.error("a script is required")
@@ -128,6 +136,8 @@ def build_window_class():
             self.setAcceptDrops(True)
             self.script = None
             self.issues = []
+            self.comparison = None
+            self.suggested_older = ""
             self.proc = None
             self.proc_buffer = ""
             self.result = None
@@ -161,6 +171,7 @@ def build_window_class():
             root.addWidget(self.tabs, 1)
             self.tabs.addTab(self._build_problems_tab(), "Problems")
             self.tabs.addTab(self._build_nodes_tab(), "Nodes")
+            self.tabs.addTab(self._build_compare_tab(), "Compare versions")
             self.tabs.addTab(self._build_bisect_tab(), "Find breaking node (Nuke)")
             self.tabs.addTab(self._build_scenarios_tab(), "Scenarios")
 
@@ -237,6 +248,46 @@ def build_window_class():
             self.node_ctx.setLineWrapMode(W.QPlainTextEdit.NoWrap)
             self.node_ctx.setMaximumHeight(220)
             l.addWidget(self.node_ctx)
+            return w
+
+        def _build_compare_tab(self):
+            W = QtWidgets
+            w = W.QWidget()
+            l = W.QVBoxLayout(w)
+            intro = W.QLabel(
+                "Lists the nodes that are in an older version but not in the script above: use it when a "
+                "script opens but nodes have disappeared. Neither file is changed.")
+            intro.setWordWrap(True)
+            l.addWidget(intro)
+            row = W.QHBoxLayout()
+            row.addWidget(W.QLabel("Older version:"))
+            self.older_edit = W.QLineEdit()
+            self.older_edit.setPlaceholderText("An earlier version, backup or autosave of the same script")
+            self.older_edit.returnPressed.connect(self.run_compare)
+            row.addWidget(self.older_edit, 1)
+            b = W.QPushButton("Browse...")
+            b.clicked.connect(self._browse_older)
+            row.addWidget(b)
+            self.compare_btn = W.QPushButton("Compare")
+            self.compare_btn.clicked.connect(self.run_compare)
+            row.addWidget(self.compare_btn)
+            l.addLayout(row)
+            self.compare_summary = W.QLabel("")
+            self.compare_summary.setTextFormat(Qt.RichText)
+            self.compare_summary.setWordWrap(True)
+            l.addWidget(self.compare_summary)
+            split = W.QSplitter(Qt.Vertical)
+            self.compare_tree = W.QTreeWidget()
+            self.compare_tree.setHeaderLabels(["Node", "Group", "Line", "Details"])
+            self.compare_tree.currentItemChanged.connect(self._compare_selected)
+            split.addWidget(self.compare_tree)
+            self.compare_ctx = W.QPlainTextEdit()
+            self.compare_ctx.setReadOnly(True)
+            self.compare_ctx.setFont(self.mono)
+            self.compare_ctx.setLineWrapMode(W.QPlainTextEdit.NoWrap)
+            split.addWidget(self.compare_ctx)
+            split.setSizes([420, 220])
+            l.addWidget(split, 1)
             return w
 
         def _build_bisect_tab(self):
@@ -339,13 +390,14 @@ def build_window_class():
             if guess and not self.nuke_edit.text():
                 self.nuke_edit.setText(guess)
             self.log.clear()
+            self._reset_compare(path)
             self._set_loaded(True)
             self._refresh_issues()
             self._fill_nodes()
             self.tabs.setCurrentIndex(0)
 
         def _set_loaded(self, ok):
-            for w in (self.save_btn, self.report_btn, self.run_btn):
+            for w in (self.save_btn, self.report_btn, self.run_btn, self.compare_btn):
                 w.setEnabled(ok)
 
         # ---- problems tab ------------------------------------------------
@@ -528,6 +580,120 @@ def build_window_class():
             self._refresh_issues(select_key=key)
             self.tabs.setCurrentIndex(0)
 
+        # ---- compare tab -------------------------------------------------
+        def _reset_compare(self, path):
+            self.comparison = None
+            self.compare_tree.clear()
+            self.compare_ctx.clear()
+            self.compare_summary.setText("")
+            if self.older_edit.text() == self.suggested_older:     # keep a file the user chose
+                self.suggested_older = core.find_older_version(path)
+                self.older_edit.setText(self.suggested_older)
+
+        def _browse_older(self):
+            start = self.older_edit.text() or self.path_edit.text()
+            p, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, "Choose an older version", os.path.dirname(start),
+                "Nuke scripts (*.nk *.nk~ *.autosave);;All files (*)")
+            if p:
+                self.older_edit.setText(p)
+                self.run_compare()
+
+        def run_compare(self):
+            if not self.script:
+                self._warn("Scan a script first.")
+                return
+            path = self.older_edit.text().strip()
+            if not path or not os.path.isfile(path):
+                self._warn("Choose the older version to compare with.")
+                return
+            if os.path.abspath(path) == os.path.abspath(self.script.path):
+                self._warn("Both files are the same. Choose an older version.")
+                return
+            QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+            error = None
+            try:
+                self.comparison = core.compare(core.NkScript(path), self.script)
+            except Exception as e:  # show any parse failure instead of dying
+                error = e
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+            if error is not None:
+                self._warn("Could not compare the scripts:\n%s" % error)
+                return
+            self._show_comparison()
+
+        def _show_comparison(self):
+            c = self.comparison
+            colour = SEV_COLOURS["error"] if c.missing else SEV_COLOURS["info"]
+            text = '<span style="color:%s"><b>%d missing</b></span>, %d renamed, %d moved, %d added.' % (
+                colour, len(c.missing), len(c.renamed), len(c.moved), len(c.added))
+            if c.unrelated:
+                text += (' <span style="color:%s">Very few nodes match: are these versions of the same '
+                         "script?</span>" % SEV_COLOURS["warning"])
+            elif c.missing:
+                text += (" A missing node may have been deleted on purpose. To get one back, open the older "
+                         "script and copy it across.")
+            self.compare_summary.setText(text)
+
+            t = self.compare_tree
+            t.blockSignals(True)
+            t.clear()
+            parents = {}
+
+            def section(title, count):
+                it = QtWidgets.QTreeWidgetItem(["%s (%d)" % (title, count)])
+                t.addTopLevelItem(it)
+                return it
+
+            def row(parent, side, st, title, details):
+                it = QtWidgets.QTreeWidgetItem([title, core.group_text(st.group), str(st.start + 1), details])
+                it.setData(0, Qt.UserRole, side)
+                it.setData(1, Qt.UserRole, st.idx)
+                parent.addChild(it)
+                return it
+
+            top = section("Missing", len(c.missing))
+            for m in c.missing:
+                details = m.note
+                if m.inside:
+                    details = "; ".join(x for x in ("%d node(s) inside are missing too" % m.inside, details) if x)
+                it = row(parents.get(m.old.group, top), "old", m.old, m.title, details)
+                it.setForeground(0, QtGui.QBrush(QtGui.QColor(SEV_COLOURS["error"])))
+                if m.inside:
+                    parents[m.old.group + (m.old.name,)] = it
+            top.setExpanded(True)
+            if c.renamed:
+                top = section("Renamed (probably)", len(c.renamed))
+                for m in c.renamed:
+                    row(top, "old", m.old, m.title, "now %s, line %d" % (m.new.name, m.new.start + 1))
+            if c.moved:
+                top = section("Moved to another group", len(c.moved))
+                for m in c.moved:
+                    row(top, "old", m.old, m.title, "now in %s" % core.group_text(m.new.group))
+            if c.added:
+                top = section("Added", len(c.added))
+                for st in c.added:
+                    row(top, "new", st, st.label, "")
+            for k in range(4):
+                t.resizeColumnToContents(k)
+            t.blockSignals(False)
+            self.compare_ctx.clear()
+            if c.missing:
+                t.setCurrentItem(t.topLevelItem(0).child(0))
+
+        def _compare_selected(self, item, _prev=None):
+            side = item.data(0, Qt.UserRole) if item else None
+            if not side:
+                self.compare_ctx.clear()
+                return
+            script = self.comparison.old if side == "old" else self.comparison.new
+            st = script.stmts[item.data(1, Qt.UserRole)]
+            lines = ["---- In the %s script" % ("older" if side == "old" else "newer")]
+            lines += ["%s%7d  %s" % (">>" if hit else "  ", n, text)
+                      for n, text, hit in script.context(st.start, before=2, after=25)]
+            self.compare_ctx.setPlainText("\n".join(lines))
+
         # ---- bisect tab --------------------------------------------------
         def _browse_nuke(self):
             p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Nuke executable",
@@ -626,6 +792,8 @@ def build_window_class():
             if out:
                 with open(out, "w", encoding="utf-8") as f:
                     f.write(core.report_text(self.script, self.issues))
+                    if self.comparison:
+                        f.write("\n\n" + core.comparison_text(self.comparison))
                     if self.log.toPlainText().strip():
                         f.write("\n\nNuke bisect output:\n" + self.log.toPlainText())
                 self.status.setText("Report written to %s" % out)

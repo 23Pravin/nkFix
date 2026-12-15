@@ -48,7 +48,11 @@ it, even an empty one, because broken scripts don't need to be open.
 5. **Nodes** tab: browse every node by group. **Replace selected with pass-through**
    swaps a node or a whole group for a red NoOp/Switch that keeps its connections.
    Use it to test whether a node is the culprit.
-6. **Scenarios** tab: the full list of failure scenarios.
+6. **Compare versions** tab: for a script that opens but has lost nodes. Choose an older
+   version and press **Compare** to list the nodes that are missing from the newer one,
+   and the ones that were renamed, moved to another group or added. nkFix suggests the
+   previous version number, or the `.nk~` backup, if it is in the same folder.
+7. **Scenarios** tab: the full list of failure scenarios.
 
 ## Scenarios detected
 
@@ -78,18 +82,24 @@ checked inside when its contents are saved in the script; otherwise only the nod
 python nkFix.py script.nk                 # open the UI with a script
 python nkFix.py --scan script.nk          # print the report (exit code 1 if errors)
 python nkFix.py --fix script.nk -o out.nk # apply the default fixes
+python nkFix.py --compare old.nk new.nk   # list nodes missing from new.nk (exit code 1 if any)
 Nuke15.1 -t nkFix.py --bisect script.nk   # find the breaking node in a terminal
 ```
 
-`--scan` and `--fix` only need Python 3.10 or newer, with no Qt and no Nuke, so they can
+`--scan`, `--fix` and `--compare` only need Python 3.10 or newer, with no Qt and no Nuke, so they can
 run in batch over a whole show.
 
 ## Notes
 
+- **Compare versions** cannot tell a lost node from one that was deleted on purpose. A
+  missing node marked "still mentioned on line ..." is more likely to be a loss. nkFix does
+  not restore nodes: open the older script and copy them across.
 - The suggested clone master is a heuristic: a node in the same group, written before the
   copies, with the same number of inputs, and closest to them in the node graph. It
   matched the manual analysis in both scripts, but check it in the **In the file** pane.
 - Decloned copies are independent nodes. Group controls that were linked to the master
   (for example DefocusPlus *Use GPU* and *Post Upres Filter*) now change only the master.
-- Avoid clones in production scripts (Foundry bug ID 361035). Use copies or expression
-  links instead.
+- Cloned nodes can corrupt a script and delete nodes from it
+  ([Foundry bug ID 361035](https://support.foundry.com/hc/en-us/articles/360000465220-ID-361035-Cloned-nodes-can-delete-nodes-and-cause-corruptions-within-Nuke-scripts),
+  Foundry login needed). Foundry lists it as fixed in Nuke 15.2v1. In earlier versions,
+  avoid clones in production scripts: use copies or expression links instead.
