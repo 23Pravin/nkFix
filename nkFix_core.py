@@ -11,11 +11,13 @@ Scenarios covered (see SCENARIOS below for the full write-ups):
   line_endings     Windows CRLF line endings
   bad_bytes        NUL / control bytes inside the file
   truncated        the file ends in the middle of a node (crash / disk full)
+  missing_brace    a node or knob lost its closing brace; later nodes are intact
   group_balance    Group without end_group, or a stray end_group
   stack_underflow  a node expects more inputs than are on the stack
   link_knob        a group's linked knob points to a node that does not exist
   unknown_class    node type is not built into Nuke (plugin / gizmo needed)
   duplicate_name   two nodes with the same name in one group
+  blink_abs        BlinkScript kernel uses abs(), which can make scripts unopenable
   nuke_break       Nuke itself stops loading at this node (from the bisect)
   pipeline         the file loads in plain Nuke: the failure is in startup code
   manual           a node you chose to replace with a pass-through
@@ -28,7 +30,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # --------------------------------------------------------------------------
 # Scenario catalogue (shown in the UI and in reports)
@@ -78,6 +80,15 @@ SCENARIOS = collections.OrderedDict([
         seen_in="Typical with a full disk or a crash during autosave.",
         fix="Keep everything up to the last complete node and close any open groups. Anything after "
             "the cut is lost: recover it from the previous version or the autosave (.autosave).")),
+    ("missing_brace", dict(
+        title="Missing closing brace",
+        symptom='Nuke reports a "missing close brace" error and loads only part of the script, or nothing.',
+        cause="A node or one of its knobs lost its closing }, so everything after it is read as part of "
+              "that node. Foundry ID 216719 describes Nuke saving a Switch node this way; a hand edit or a "
+              "bad merge can do it too.",
+        seen_in="Foundry bug report; typical after hand-editing.",
+        fix="Add the missing brace and keep every node after it. If the exact place is unclear, replace "
+            "only the broken node with a pass-through.")),
     ("group_balance", dict(
         title="Unclosed Group or stray end_group",
         symptom="Nodes end up in the wrong group, or loading stops with an error.",
@@ -114,6 +125,14 @@ SCENARIOS = collections.OrderedDict([
         cause="Hand edits or merging scripts.",
         seen_in="Rare.",
         fix="Informational: check expressions that reference the name.")),
+    ("blink_abs", dict(
+        title="BlinkScript kernel uses abs()",
+        symptom="The script saves normally but cannot be opened again.",
+        cause="Foundry ID 602582: in some Nuke 15.1 and 15.2 releases, certain BlinkScript nodes that use "
+              "abs() can make the saved script unopenable.",
+        seen_in="Foundry bug report.",
+        fix="Report only. Foundry's workaround is to use fabs() instead of abs() in the kernel. Check "
+            "each use by hand: fabs() is for floats, so it can change integer maths.")),
     ("nuke_break", dict(
         title="Nuke stops loading at this node",
         symptom="Found by running the script through Nuke in terminal mode, loading larger and larger "
@@ -189,6 +208,11 @@ NODE_START = re.compile(r"^([A-Za-z_][\w]*) \{")
 SET_RE = re.compile(r"^set (\S+) \[stack 0\]\s*$")
 LINK_RE = re.compile(r"^addUserKnob \{41 \S+.*? T ([A-Za-z_][\w]*)\.([\w.]+)")
 _TOKENS = re.compile(r'\\.|[{}"]', re.S)
+# A line that can only start a new statement (knob lines are indented or do not end in "{").
+STMT_START = re.compile(r"^(?:push (?:\$\S+|0)\s*$|set \S+ \[stack 0\]\s*$|end_group\s*$"
+                        r"|clone \S+ (?:\S+ )?\{\s*$|[A-Za-z_][\w.]* \{\s*$)")
+BLINK_COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+BLINK_ABS = re.compile(r"(?<![\w.])abs\s*\(")
 
 
 # --------------------------------------------------------------------------
@@ -248,15 +272,50 @@ class Issue:
         return self.fixes[self.choice] if 0 <= self.choice < len(self.fixes) else None
 
 
+@dataclass
+class BrokenBlock:
+    """A statement that lost one or more closing braces."""
+    end: int                  # 0-based last line of the statement
+    line: int                 # 0-based line to look at (where the brace is missing)
+    knob_lines: list
+    fixed: list | None        # the statement's lines with the braces added, None if unclear
+
+
 # --------------------------------------------------------------------------
 # Parsing
 # --------------------------------------------------------------------------
+def _advance(s, depth, in_quote):
+    """Read one line. Returns the new (depth, in_quote); stops when depth reaches 0.
+
+    Quotes start a quoted word only at the beginning of a word, like Tcl.
+    """
+    for m in _TOKENS.finditer(s):
+        t = m.group()
+        if t[0] == "\\":
+            continue
+        if in_quote:
+            if t == '"':
+                in_quote = False
+            continue
+        if t == '"':
+            p = m.start()
+            if depth >= 1 and (p == 0 or s[p - 1] in " \t{"):
+                in_quote = True
+            continue
+        if t == "{":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                break
+    return depth, in_quote
+
+
 def scan_block(lines, start):
     """Find the end of the {...} block opened on lines[start].
 
     Returns (end_line, knob_lines) or (None, knob_lines) if the file ends first.
     knob_lines are the lines that start at the node's own level (its knobs).
-    Quotes start a quoted word only at the beginning of a word, like Tcl.
     """
     depth = 0
     in_quote = False
@@ -267,26 +326,58 @@ def scan_block(lines, start):
             knobs.append(k)
         if not in_quote and "{" not in s and "}" not in s and '"' not in s:
             continue
-        for m in _TOKENS.finditer(s):
-            t = m.group()
-            if t[0] == "\\":
-                continue
-            if in_quote:
-                if t == '"':
-                    in_quote = False
-                continue
-            if t == '"':
-                p = m.start()
-                if depth >= 1 and (p == 0 or s[p - 1] in " \t{"):
-                    in_quote = True
-                continue
-            if t == "{":
-                depth += 1
-            else:
-                depth -= 1
-                if depth == 0:
-                    return k, knobs
+        depth, in_quote = _advance(s, depth, in_quote)
+        if depth == 0:
+            return k, knobs
     return None, knobs
+
+
+def find_missing_brace(lines, start):
+    """Explain a block that never closes although other statements follow it.
+
+    Returns a BrokenBlock, or None if nothing follows (the file is truncated) or
+    the block is inside an open quote, where a "node" may just be script text.
+    """
+    depth, in_quote = _advance(lines[start], 0, False)
+    knob = None       # last line that began at the node's own level
+    for stop in range(start + 1, len(lines)):
+        if not in_quote:
+            if STMT_START.match(lines[stop]):
+                break
+            if depth == 1:
+                knob = stop
+        depth, in_quote = _advance(lines[stop], depth, in_quote)
+    else:
+        return None
+    end = stop - 1
+    while end > start and not lines[end].strip():
+        end -= 1
+
+    # A final "}" line means the node itself was closed, so a knob lost its brace.
+    closed = end > start and lines[end].rstrip() == "}"
+    in_knob = depth if closed else depth - 1
+    fixed = list(lines[start:end + 1])
+    if not closed:
+        fixed.append("}")
+    if in_knob and knob is not None:
+        fixed[knob - start] += "}" * in_knob
+    fixed_end, fixed_knobs = scan_block(fixed, 0)
+    if fixed_end == len(fixed) - 1:
+        knobs = [start + k for k in fixed_knobs if start + k <= end]
+    else:
+        fixed = None
+        knobs = list(range(start + 1, end + 1))
+    return BrokenBlock(end, knob if in_knob and knob is not None else end, knobs, fixed)
+
+
+def has_complete_node_after(lines, start):
+    """True if a complete, named node appears somewhere after lines[start]."""
+    for k in range(start + 1, len(lines)):
+        if NODE_START.match(lines[k]) and STMT_START.match(lines[k]):
+            end, knobs = scan_block(lines, k)
+            if end is not None and any(lines[n].lstrip().startswith("name ") for n in knobs):
+                return True
+    return False
 
 
 def _inputs_value(text):
@@ -326,6 +417,7 @@ class NkScript:
             self.lines.pop()
         self.stmts = []
         self.truncated_at = None      # Stmt where parsing hit EOF inside a block
+        self.missing_braces = []      # (Stmt, BrokenBlock)
         self.stray_end_groups = []    # Stmt
         self.open_groups_at_eof = []  # Stmt (Group nodes never closed)
         self.version = ""
@@ -371,6 +463,10 @@ class NkScript:
                         kind = {"define_window_layout_xml": "header", "Root": "root",
                                 "add_layer": "other"}.get(cls, "node")
                         st = Stmt(len(self.stmts), kind, i, i, path, cls=cls)
+                    broken = find_missing_brace(L, i) if end is None else None
+                    if broken is not None:
+                        end, knobs = broken.end, broken.knob_lines
+                        self.missing_braces.append((st, broken))
                     if end is None:
                         st.end = len(L) - 1
                         self.truncated_at = st
@@ -470,11 +566,31 @@ def analyse(script):
                             fixes=[FixOption("Remove them (always applied)", "noop")], choice=0))
     if S.truncated_at is not None:
         t = S.truncated_at
+        # Never cut by default if that would throw away nodes that look intact.
+        intact = has_complete_node_after(S.lines, t.start)
+        detail = "Everything from line %d on is incomplete." % (t.start + 1)
+        if intact:
+            detail = ("Text that looks like complete nodes follows line %d, so this may be a missing quote "
+                      "rather than a truncated file. Cutting would remove those nodes, so it is not "
+                      "selected: check the node by hand first." % (t.start + 1))
         issues.append(Issue("trunc", "truncated", "error", t.start + 1,
                             "File ends inside %s (line %d): it is truncated" % (t.label, t.start + 1),
-                            detail="Everything from line %d on is incomplete." % (t.start + 1),
+                            detail=detail,
                             fixes=[FixOption("Cut at the last complete node and close open groups",
-                                             "truncate", {"stmt": t.idx})], choice=0, group=t.group))
+                                             "truncate", {"stmt": t.idx})], choice=-1 if intact else 0,
+                            group=t.group))
+    for st, broken in S.missing_braces:
+        fixes = []
+        if broken.fixed is not None:
+            fixes.append(FixOption("Add the missing brace and keep everything after it", "replace_block",
+                                   {"start": st.start, "end": st.end, "lines": broken.fixed}))
+        if st.kind in ("node", "clone"):
+            fixes.append(FixOption("Replace %s with a pass-through" % st.label, "passthrough", {"stmt": st.idx}))
+        issues.append(Issue("brace%d" % st.start, "missing_brace", "error", broken.line + 1,
+                            "%s (line %d) is missing a closing brace" % (st.label, st.start + 1),
+                            detail="The brace is missing at or near line %d. The nodes after it are kept. Check "
+                                   "this node's settings after the repair." % (broken.line + 1),
+                            fixes=fixes, choice=0 if fixes else -1, group=st.group))
     if S.open_groups_at_eof and S.truncated_at is None:
         names = ", ".join(g.name for g in S.open_groups_at_eof)
         issues.append(Issue("opengroups", "group_balance", "error", S.open_groups_at_eof[-1].start + 1,
@@ -577,6 +693,21 @@ def analyse(script):
                                     "%s: linked knob points to missing node %s" % (st.label, target),
                                     fixes=[FixOption("Remove this link knob line", "remove_lines",
                                                      {"start": k, "end": k})], choice=-1, group=st.group))
+
+    # ---- BlinkScript kernels -------------------------------------------
+    for st in S.nodes():
+        if st.cls != "BlinkScript":
+            continue
+        for k, nxt in zip(st.knob_lines, st.knob_lines[1:] + [st.end]):
+            if not S.lines[k].lstrip().startswith("kernelSource "):
+                continue
+            source = "\n".join(S.lines[k:max(nxt, k + 1)]).replace("\\n", "\n")
+            count = len(BLINK_ABS.findall(BLINK_COMMENTS.sub(" ", source)))
+            if count:
+                issues.append(Issue("abs%d" % st.start, "blink_abs", "warning", k + 1,
+                                    "%s: kernel uses abs() %d time(s)" % (st.label, count),
+                                    detail="Not changed automatically. Replace abs() with fabs() by hand where "
+                                           "the value is a float.", group=st.group))
 
     # ---- node classes ------------------------------------------------
     unknown = collections.OrderedDict()
@@ -696,6 +827,8 @@ class Repairer:
             return []
         if opt.kind == "replace_line":
             return [Edit(p["line"], p["line"], [p["text"]], why)]
+        if opt.kind == "replace_block":
+            return [Edit(p["start"], p["end"], list(p["lines"]), why)]
         if opt.kind == "remove_lines":
             return [Edit(p["start"], p["end"], [], why)]
         if opt.kind == "insert_before":
