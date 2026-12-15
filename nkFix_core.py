@@ -30,7 +30,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-VERSION = "1.1.0"
+VERSION = "1.3.0"
 
 # --------------------------------------------------------------------------
 # Scenario catalogue (shown in the UI and in reports)
@@ -45,12 +45,12 @@ SCENARIOS = collections.OrderedDict([
               "(Foundry ID 361035, 'Cloned nodes can delete nodes and cause corruptions') can lose the "
               "master's definition while its copies remain, so the copies reference a variable that does "
               "not exist (Foundry ID 600654: a 'blank error message' occurs when a variable that does not "
-              "exist is referenced inside a Group).",
+              "exist is referenced inside a Group). Foundry lists 361035 as fixed in Nuke 15.2v1.",
         seen_in="Two production comp scripts (Nuke 15.1): 25 clones inside a DefocusPlus gizmo group, "
                 "and 15 clones inside three QC groups.",
         fix="Rebuild every copy as an independent node with the master's settings (de-clone), choosing "
             "the master from the ranked candidates; or replace the copies with pass-through nodes. "
-            "Afterwards, avoid clones in production scripts: use plain copies or expression links.")),
+            "Afterwards, avoid clones in versions before Nuke 15.2v1: use plain copies or expression links.")),
     ("undefined_var", dict(
         title="Reference to a node that was never defined",
         symptom='"blank error message" or "unknown variable" while loading; connections missing.',
@@ -197,20 +197,23 @@ GeoEnvironmentLight GeoAxis GeoMaterial GeoBindMaterial GeoPreviewSurface GeoCon
 GeoRender GeoSelect GeoEdit GeoAssign GeoLookAt GeoMergeLayers GeoAnimation GeoInstancer
 """.split())
 
-GROUP_CLASSES = ("Group", "Gizmo")
+NATIVE_OFX = ("OFXuk.co.thefoundry.keylight.",)   # OFX plugins that ship with Nuke
+GROUP_CLASSES = ("Group", "Gizmo", "LiveGroup")
 NOT_CLONE_MASTERS = {"Dot", "Input", "Output", "BackdropNode", "StickyNote", "Viewer", "Root",
                      "Group", "Gizmo", "LiveGroup"}
 NO_STACK_CLASSES = {"BackdropNode", "StickyNote"}  # neither consume nor produce stack entries
 
 CLONE_USE = re.compile(r"^clone \$(\S+) \{")
-CLONE_MASTER = re.compile(r"^clone (node\S+) ([A-Za-z_][\w]*) \{")
-NODE_START = re.compile(r"^([A-Za-z_][\w]*) \{")
+CLONE_MASTER = re.compile(r"^clone (node\S+) ([A-Za-z_][\w.]*) \{")   # dots: OFXuk.co.thefoundry...
+NODE_START = re.compile(r"^([A-Za-z_][\w.]*) \{")
 SET_RE = re.compile(r"^set (\S+) \[stack 0\]\s*$")
 LINK_RE = re.compile(r"^addUserKnob \{41 \S+.*? T ([A-Za-z_][\w]*)\.([\w.]+)")
 _TOKENS = re.compile(r'\\.|[{}"]', re.S)
-# A line that can only start a new statement (knob lines are indented or do not end in "{").
+# A line that starts a new statement. Group contents can be indented, so compare the indentation too.
 STMT_START = re.compile(r"^(?:push (?:\$\S+|0)\s*$|set \S+ \[stack 0\]\s*$|end_group\s*$"
                         r"|clone \S+ (?:\S+ )?\{\s*$|[A-Za-z_][\w.]* \{\s*$)")
+GROUP_START = re.compile(r"^(?:%s) \{" % "|".join(GROUP_CLASSES))
+FIRST_IN_GROUP = re.compile(r"^[A-Z][\w.]* \{\s*$")
 BLINK_COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 BLINK_ABS = re.compile(r"(?<![\w.])abs\s*\(")
 
@@ -284,6 +287,10 @@ class BrokenBlock:
 # --------------------------------------------------------------------------
 # Parsing
 # --------------------------------------------------------------------------
+def _indent(s):
+    return len(s) - len(s.lstrip())
+
+
 def _advance(s, depth, in_quote):
     """Read one line. Returns the new (depth, in_quote); stops when depth reaches 0.
 
@@ -340,10 +347,15 @@ def find_missing_brace(lines, start):
     """
     depth, in_quote = _advance(lines[start], 0, False)
     knob = None       # last line that began at the node's own level
+    level = _indent(lines[start])
+    is_group = GROUP_START.match(lines[start].lstrip())
     for stop in range(start + 1, len(lines)):
         if not in_quote:
-            if STMT_START.match(lines[stop]):
-                break
+            s = lines[stop].lstrip()
+            if STMT_START.match(s):
+                extra = _indent(lines[stop]) - level
+                if extra <= 0 or (is_group and extra == 1 and FIRST_IN_GROUP.match(s)):
+                    break
             if depth == 1:
                 knob = stop
         depth, in_quote = _advance(lines[stop], depth, in_quote)
@@ -354,11 +366,12 @@ def find_missing_brace(lines, start):
         end -= 1
 
     # A final "}" line means the node itself was closed, so a knob lost its brace.
-    closed = end > start and lines[end].rstrip() == "}"
+    close = lines[start][:level] + "}"
+    closed = end > start and lines[end].rstrip() == close
     in_knob = depth if closed else depth - 1
     fixed = list(lines[start:end + 1])
     if not closed:
-        fixed.append("}")
+        fixed.append(close)
     if in_knob and knob is not None:
         fixed[knob - start] += "}" * in_knob
     fixed_end, fixed_knobs = scan_block(fixed, 0)
@@ -373,7 +386,8 @@ def find_missing_brace(lines, start):
 def has_complete_node_after(lines, start):
     """True if a complete, named node appears somewhere after lines[start]."""
     for k in range(start + 1, len(lines)):
-        if NODE_START.match(lines[k]) and STMT_START.match(lines[k]):
+        s = lines[k].lstrip()
+        if NODE_START.match(s) and STMT_START.match(s):
             end, knobs = scan_block(lines, k)
             if end is not None and any(lines[n].lstrip().startswith("name ") for n in knobs):
                 return True
@@ -425,17 +439,56 @@ class NkScript:
 
     # ---- parsing -------------------------------------------------------
     def _parse(self):
+        """Read the statements, working out which LiveGroups have their contents in the file.
+
+        A LiveGroup can be saved with its contents and an end_group, or as a lone node. An
+        end_group that is left over belongs to a LiveGroup that was first read as a lone node.
+        """
+        blocks = {}        # start line -> scan_block result, so a second pass is cheap
+        with_contents = set()
+        while True:
+            self._read_statements(blocks, with_contents)
+            owner = self._livegroup_of_stray_end()
+            if owner is None:
+                return
+            with_contents.add(owner.start)
+
+    def _livegroup_of_stray_end(self):
+        for stray in self.stray_end_groups:
+            lone = [s for s in self.stmts[:stray.idx] if s.cls == "LiveGroup" and s.group_end < 0]
+            # Prefer one that is directly followed by an Input: those only exist inside groups.
+            sure = [s for s in lone if self.stmts[s.idx + 1].cls == "Input"]
+            if lone:
+                return (sure or lone)[-1]
+        return None
+
+    def _starts_contents(self, st, at_root):
+        """True if the line after this LiveGroup can only be the start of its contents."""
+        for k in range(st.end + 1, len(self.lines)):
+            s = self.lines[k]
+            if s.strip():
+                return (_indent(s) > _indent(self.lines[st.start])
+                        or (at_root and s.lstrip().startswith("Input {")))
+        return False
+
+    def _read_statements(self, blocks, with_contents):
+        self.stmts = []
+        self.truncated_at = None
+        self.missing_braces = []
+        self.stray_end_groups = []
         L = self.lines
         i = 0
         group_stack = []   # Stmt of open groups
         while i < len(L):
-            s = L[i]
+            s = L[i].lstrip()      # the contents of a group can be indented
             path = tuple(g.name for g in group_stack)
             st = None
-            if not s.strip() or s.startswith("#"):
+            if not s or s.startswith("#"):
                 i += 1
                 continue
-            if s.startswith("version "):
+            if s != L[i] and not STMT_START.match(s):
+                st = Stmt(len(self.stmts), "other", i, i, path)
+            elif s.startswith("version "):
                 self.version = s[8:].strip()
                 st = Stmt(len(self.stmts), "other", i, i, path)
             elif s.startswith("push "):
@@ -455,7 +508,9 @@ class NkScript:
                 m_master = CLONE_MASTER.match(s)
                 m_node = NODE_START.match(s)
                 if m_use or m_master or m_node:
-                    end, knobs = scan_block(L, i)
+                    if i not in blocks:
+                        blocks[i] = scan_block(L, i)
+                    end, knobs = blocks[i]
                     if m_use:
                         st = Stmt(len(self.stmts), "clone", i, i, path, var=m_use.group(1))
                     else:
@@ -475,7 +530,9 @@ class NkScript:
                     st.end = end
                     st.knob_lines = knobs
                     self._read_knobs(st)
-                    if st.kind == "node" and st.cls in GROUP_CLASSES:
+                    if st.kind == "node" and st.cls in GROUP_CLASSES and (
+                            st.cls != "LiveGroup" or i in with_contents
+                            or self._starts_contents(st, not group_stack)):
                         group_stack.append(st)
                 else:
                     st = Stmt(len(self.stmts), "other", i, i, path)
@@ -680,6 +737,8 @@ def analyse(script):
         if st.name:
             names_by_group[st.group].add(st.name)
     for st in S.nodes():
+        if st.cls == "LiveGroup" and st.group_end < 0:
+            continue    # its contents are in another file
         scope = st.group + (st.name,) if st.cls in GROUP_CLASSES else st.group
         for k in st.knob_lines:
             m = LINK_RE.match(S.lines[k].lstrip())
@@ -712,7 +771,7 @@ def analyse(script):
     # ---- node classes ------------------------------------------------
     unknown = collections.OrderedDict()
     for st in S.stmts:
-        if st.kind == "node" and st.cls not in NATIVE_CLASSES:
+        if st.kind == "node" and st.cls not in NATIVE_CLASSES and not st.cls.startswith(NATIVE_OFX):
             unknown.setdefault(st.cls, []).append(st)
     for cls, sts in unknown.items():
         plugin = "OFX plugin" if cls.startswith("OFX") else "plugin or gizmo"
@@ -795,6 +854,10 @@ class Repairer:
             out.append(line)
         return out
 
+    def _margin(self, st):
+        line = self.S.lines[st.start]
+        return line[:_indent(line)]
+
     def _passthrough(self, st, why):
         n = st.inputs
         if st.kind == "node" and st.cls in GROUP_CLASSES:
@@ -814,7 +877,8 @@ class Repairer:
         if st.ypos is not None:
             new.append("ypos %g" % st.ypos)
         new.append("}")
-        return Edit(st.start, end, new, why)
+        indent = self._margin(st)
+        return Edit(st.start, end, [indent + x for x in new], why)
 
     def edits_for(self, issue):
         opt = issue.chosen
@@ -858,8 +922,9 @@ class Repairer:
                 inputs = [x for x in extra if x.lstrip().startswith("inputs ")]
                 rest = [x for x in extra if not x.lstrip().startswith("inputs ")]
                 name = self._unique(u.group, base)
-                out.append(Edit(u.start, u.end, ["%s {" % master.cls] + inputs + body + ["name %s" % name] + rest
-                                + ["}"], why))
+                indent = self._margin(u)
+                out.append(Edit(u.start, u.end, [indent + "%s {" % master.cls] + inputs + body
+                                + [indent + "name %s" % name] + rest + [indent + "}"], why))
             return out
         raise ValueError("unknown fix kind %s" % opt.kind)
 
@@ -926,6 +991,271 @@ def report_text(script, issues):
         if iss.chosen:
             out.append("    fix: %s" % iss.chosen.label)
         out.append("")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
+# Compare with an older version
+# --------------------------------------------------------------------------
+LAYOUT_KNOBS = {"name", "xpos", "ypos", "selected"}
+VERSION_IN_NAME = re.compile(r"(?<=[vV])\d+(?!.*[vV]\d)")
+MENTION = re.compile(r"(?<![\w/\\])([A-Za-z_]\w*)\.[A-Za-z_]")
+
+
+@dataclass
+class Change:
+    """One node of the older script that is missing, renamed or moved in the newer one."""
+    old: Stmt
+    title: str                # "Blur Blur1" or "clone of Blur1"
+    new: Stmt | None = None
+    inside: int = 0           # missing groups: how many of the nodes inside are missing too
+    note: str = ""
+
+
+@dataclass
+class Comparison:
+    old: NkScript
+    new: NkScript
+    missing: list = field(default_factory=list)   # [Change], groups before their contents
+    renamed: list = field(default_factory=list)   # [Change]
+    moved: list = field(default_factory=list)     # [Change]
+    added: list = field(default_factory=list)     # [Stmt]
+    kept: int = 0
+
+    @property
+    def unrelated(self):
+        """True if so little matches that these are probably different scripts."""
+        return self.kept * 5 < min(len(self.old.nodes()), len(self.new.nodes()))
+
+
+class _Side:
+    """Lookups for one of the two scripts."""
+
+    def __init__(self, script):
+        self.S = script
+        self.children = collections.defaultdict(list)
+        masters = {}          # variable -> name of the node it was set from
+        group_at_end = {s.group_end: s for s in script.stmts if s.group_end >= 0}
+        self.master = {}      # idx of a clone copy -> name of its master, "" if it is lost
+        prev = None
+        for st in script.stmts:
+            if st.kind == "set" and prev is not None:
+                masters[st.var] = self.master.get(prev.idx) or prev.name
+            elif st.kind == "end_group":
+                prev = group_at_end.get(st.start)
+                continue
+            if st.kind == "clone":
+                self.master[st.idx] = masters.get(st.var, "")
+            if st.kind in ("node", "clone"):
+                self.children[st.group].append(st)
+                prev = st
+            elif st.kind != "set":
+                prev = None
+
+    def key(self, st):
+        """What identifies a node inside its group. Variables change on every save, so they do not count."""
+        if st.name:
+            return st.name
+        return "clone of %s" % self.master[st.idx] if st.kind == "clone" else "unnamed %s" % st.cls
+
+    def title(self, st):
+        if st.kind == "clone" and not st.name:
+            return "clone of %s" % (self.master[st.idx] or "a lost master")
+        return st.label
+
+    def orphan(self, st):
+        return st.kind == "clone" and not self.master[st.idx]
+
+    def settings(self, st):
+        """The node's knobs without its name and position, plus the names inside a group."""
+        knobs = set(st.knob_lines)
+        out = []
+        for k in range(st.start + 1, st.end):
+            line = self.S.lines[k].strip()
+            if not (k in knobs and line.split(" ", 1)[0] in LAYOUT_KNOBS):
+                out.append(line)
+        if st.group_end >= 0:
+            out.extend(c.name for c in self.children[st.group + (st.name,)])
+        return tuple(out)
+
+    def with_contents(self, st):
+        out = [st]
+        if st.kind == "node" and st.cls in GROUP_CLASSES:
+            for c in self.children[st.group + (st.name,)]:
+                out.extend(self.with_contents(c))
+        return out
+
+
+def _base_class(st):
+    """Merge2 -> Merge: Nuke upgrades node types when it saves."""
+    return st.cls.rstrip("0123456789") if st.kind == "node" else "clone"
+
+
+def compare(old, new):
+    """Find the nodes of the older script that are gone from the newer one. Returns a Comparison."""
+    result = Comparison(old, new)
+    A, B = _Side(old), _Side(new)
+    gone, extra = [], []      # unmatched Stmt of each side, including the contents of groups
+    notes = {}                # idx of an old node -> note
+    todo = [((), ())]         # (group in old, group in new) pairs whose direct contents are compared
+
+    def matched(a, b):
+        result.kept += 1
+        if a.kind == b.kind == "node" and a.cls in GROUP_CLASSES and b.cls in GROUP_CLASSES:
+            if any(s.cls == "LiveGroup" and s.group_end < 0 for s in (a, b)):
+                return        # the contents are in another file on one side
+            todo.append((a.group + (a.name,), b.group + (b.name,)))
+
+    while todo:
+        path_a, path_b = todo.pop()
+        by_key = collections.defaultdict(list)
+        for b in B.children[path_b]:
+            by_key[B.key(b)].append(b)
+        left = []
+        for a in A.children[path_a]:
+            same = by_key[A.key(a)]
+            hit = next((b for b in same if _base_class(a) == _base_class(b)), None)
+            if hit is not None:
+                same.remove(hit)
+                matched(a, hit)
+            else:
+                if same:
+                    notes[a.idx] = "a different node, %s, has this name now" % same[0].cls
+                left.append(a)
+        spare = [b for b in B.children[path_b] if any(b is x for x in by_key[B.key(b)])]
+
+        # Clone copies that lost their master are still there: do not call them missing.
+        orphans = [b for b in spare if B.orphan(b)]
+        for a in [a for a in left if a.kind == "clone"]:
+            if not orphans:
+                break
+            hit = next((b for b in orphans if (b.xpos, b.ypos) == (a.xpos, a.ypos)), orphans[0])
+            orphans.remove(hit)
+            spare.remove(hit)
+            left.remove(a)
+            result.kept += 1
+
+        # Renamed: the same type with the same settings, or at exactly the same place.
+        settings = collections.defaultdict(list)
+        places = collections.defaultdict(list)
+        for b in spare:
+            if b.kind == "node":
+                settings[(_base_class(b), B.settings(b))].append(b)
+                if b.xpos is not None and b.ypos is not None:
+                    places[(_base_class(b), b.xpos, b.ypos)].append(b)
+        used = set()
+        for a in left:
+            hit = None
+            if a.kind == "node":
+                knobs = A.settings(a)
+                options = list(places[(_base_class(a), a.xpos, a.ypos)])
+                if any(not k.startswith("inputs ") for k in knobs):
+                    options += settings[(_base_class(a), knobs)]
+                hit = next((b for b in options if b.idx not in used), None)
+            if hit is None:
+                gone.extend(A.with_contents(a))
+            else:
+                used.add(hit.idx)
+                result.renamed.append(Change(a, A.title(a), hit))
+                matched(a, hit)
+        for b in spare:
+            if b.idx not in used:
+                extra.extend(B.with_contents(b))
+
+    # Moved: the same name, type and settings in another group.
+    elsewhere = collections.defaultdict(list)
+    for b in extra:
+        elsewhere[(B.key(b), _base_class(b), B.settings(b))].append(b)
+    moved_old, moved_new, missing = set(), set(), []
+    for a in gone:
+        options = elsewhere[(A.key(a), _base_class(a), A.settings(a))]
+        hit = next((b for b in options if b.group != a.group), None) if a.name else None
+        if hit is None:
+            missing.append(a)
+            continue
+        options.remove(hit)
+        result.kept += 1
+        moved_new.add(hit.idx)
+        moved_old.add(a.group + (a.name,))
+        if a.group not in moved_old:      # moved along with its group: listed once
+            result.moved.append(Change(a, A.title(a), hit))
+    result.added = sorted((b for b in extra if b.idx not in moved_new), key=lambda s: s.start)
+
+    # A missing node that something still refers to was probably not deleted on purpose.
+    present = {s.name for s in new.nodes()}
+    wanted = {a.name for a in missing if a.name and a.name not in present}
+    mentions = {}
+    if wanted:
+        for n, line in enumerate(new.lines, 1):
+            if "." in line:
+                for name in MENTION.findall(line):
+                    if name in wanted:
+                        mentions.setdefault(name, n)
+    for a in sorted(missing, key=lambda s: s.start):
+        path = a.group + (a.name,)
+        inside = sum(1 for m in missing if m.group[:len(path)] == path) \
+            if a.kind == "node" and a.cls in GROUP_CLASSES else 0
+        note = [notes[a.idx]] if a.idx in notes else []
+        if a.name in mentions:
+            note.append("still mentioned on line %d of the newer script" % mentions[a.name])
+        result.missing.append(Change(a, A.title(a), inside=inside, note="; ".join(note)))
+    result.renamed.sort(key=lambda c: c.old.start)
+    result.moved.sort(key=lambda c: c.old.start)
+    return result
+
+
+def find_older_version(path):
+    """The previous numbered version next to the script, else its backup (script.nk~), else ""."""
+    folder, base = os.path.split(os.path.abspath(path))
+    m = VERSION_IN_NAME.search(base)
+    best = None
+    if m and os.path.isdir(folder):
+        same = re.compile(re.escape(base[:m.start()]) + r"(\d+)" + re.escape(base[m.end():]) + r"$")
+        for other in os.listdir(folder):
+            o = same.match(other)
+            if o and int(o.group(1)) < int(m.group()) and (best is None or int(o.group(1)) > best[0]):
+                best = (int(o.group(1)), other)
+    if best:
+        return os.path.join(folder, best[1])
+    backup = os.path.join(folder, base + "~")
+    return backup if os.path.isfile(backup) else ""
+
+
+def group_text(path):
+    return "/".join(path) or "main graph"
+
+
+def comparison_text(c):
+    """The comparison as plain text."""
+    out = ["nkFix %s comparison" % VERSION,
+           "Older: %s (%d nodes)" % (c.old.path, len(c.old.nodes())),
+           "Newer: %s (%d nodes)" % (c.new.path, len(c.new.nodes())), ""]
+    if c.unrelated:
+        out += ["WARNING: very few nodes match. Are these versions of the same script?", ""]
+    if not c.missing:
+        out += ["No nodes are missing from the newer script.", ""]
+    else:
+        out.append("MISSING from the newer script: %d" % len(c.missing))
+        groups = {m.old.group + (m.old.name,) for m in c.missing if m.inside}
+        for m in c.missing:
+            if m.old.group in groups:
+                continue          # counted with its group
+            line = "  %s, in %s (older script, line %d)" % (m.title, group_text(m.old.group), m.old.start + 1)
+            if m.inside:
+                line += ", with %d node(s) inside" % m.inside
+            out.append(line)
+            if m.note:
+                out.append("      %s" % m.note)
+        out += ["", "nkFix cannot tell a lost node from one that was deleted on purpose: check the list.",
+                "To get a node back, open the older script and copy it across.", ""]
+    for title, changes, text in (
+            ("RENAMED (probably)", c.renamed, lambda m: "%s is now %s" % (m.title, m.new.name)),
+            ("MOVED to another group", c.moved,
+             lambda m: "%s: %s to %s" % (m.title, group_text(m.old.group), group_text(m.new.group)))):
+        if changes:
+            out.append("%s: %d" % (title, len(changes)))
+            out += ["  " + text(m) for m in changes] + [""]
+    out.append("Added since the older script: %d" % len(c.added))
     return "\n".join(out)
 
 
