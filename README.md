@@ -59,11 +59,13 @@ it, even an empty one, because broken scripts don't need to be open.
 | Windows CRLF line endings (found in a production script) | Convert to LF |
 | NUL or control bytes | Removed |
 | Truncated file (crash or full disk while saving) | Cut at the last complete node and close open groups |
+| Missing closing brace in a node or knob (Foundry bug ID 216719, hand edits) | Add the brace and keep every node after it, or replace only that node with a pass-through |
 | Unclosed Group or stray `end_group` | Add or remove `end_group` |
 | A node expects more inputs than exist | Insert empty inputs |
 | A group's linked knob points to a missing node | Remove the link |
 | Node type that isn't built into Nuke (gizmo or plugin) | Install it, or replace with pass-throughs |
 | Duplicate node names | Report only |
+| BlinkScript kernel that uses `abs()` (Foundry bug ID 602582, some Nuke 15.1 and 15.2 releases) | Report only: change to `fabs()` by hand where the value is a float |
 | Nuke stops loading at a node (found by the bisect) | Pass-through |
 | Script loads in plain Nuke but not in the GUI | Points at startup scripts or the pipeline |
 
